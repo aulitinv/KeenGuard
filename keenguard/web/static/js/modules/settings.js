@@ -553,6 +553,7 @@ async function saveSettings(e) {
         iot_payload_max_storage_gb: document.getElementById('cfg-iot-storage-max-gb') ? parseFloat(document.getElementById('cfg-iot-storage-max-gb').value || '1.0') : undefined,
         iot_payload_retention_days: document.getElementById('cfg-iot-retention-days') ? parseInt(document.getElementById('cfg-iot-retention-days').value || '7', 10) : undefined,
         web_host: document.getElementById('cfg-web-host-any')?.checked ? '0.0.0.0' : '127.0.0.1',
+        current_password: document.getElementById('cfg-web-old-password')?.value || undefined,
         web_auth_exempt_localhost: document.getElementById('cfg-web-auth-exempt-localhost') ? Boolean(document.getElementById('cfg-web-auth-exempt-localhost').checked) : true,
         sniffer_mode: document.querySelector('input[name="cfg-sniffer-mode"]:checked')?.value || 'conntrack_passive'
     };

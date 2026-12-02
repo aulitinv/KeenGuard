@@ -14,7 +14,14 @@ from keenguard.config import (
     save_env_telegram_settings,
     persist_web_auth_settings,
 )
-from keenguard.web.auth import hash_password, is_auth_required, verify_password, revoke_all_sessions
+from keenguard.web.auth import (
+    BruteForceGuard,
+    get_client_ip,
+    hash_password,
+    is_auth_required,
+    verify_password,
+    revoke_all_sessions,
+)
 from keenguard.web.routes.auth import get_current_session_token
 from keenguard.core.forensics import forensics
 from keenguard.core.notifier import notifier
@@ -86,6 +93,7 @@ class SettingsUpdate(BaseModel):
     web_auth_enabled: Optional[str] = None
     web_auth_exempt_localhost: Optional[bool] = None
     sniffer_mode: Optional[str] = None
+    current_password: Optional[str] = None  # required to weaken web access protection
 
 
 def _mask_secret(val: Optional[str]) -> str:
@@ -118,6 +126,83 @@ class NetworkAccessUpdateRequest(BaseModel):
     web_auth_exempt_localhost: Optional[bool] = None
     old_password: Optional[str] = None
     new_password: Optional[str] = None
+    current_password: Optional[str] = None  # required to weaken web access protection
+
+
+def _require_password_for_weakening(
+    request: Request,
+    provided_password: Optional[str],
+    *,
+    new_host: Optional[str] = None,
+    new_auth_mode: Optional[str] = None,
+    new_exempt_localhost: Optional[bool] = None,
+) -> None:
+    """Requires re-entering the admin password before web access protection is weakened.
+
+    Weakening = exposing the UI to the LAN (web_host -> 0.0.0.0), turning auth off,
+    or exempting localhost from auth. Unchanged values (the UI re-sends them on every
+    save) and strengthening changes never need a password. Wrong attempts feed the
+    same brute-force lockout as /api/auth/login.
+    """
+    weakening = []
+    if new_host and new_host.strip() == "0.0.0.0" and settings.web_host != "0.0.0.0":
+        weakening.append("web_host")
+    if new_auth_mode is not None:
+        current_mode = (settings.web_auth_enabled or "auto").strip().lower()
+        if new_auth_mode.strip().lower() in ("false", "0") and current_mode not in ("false", "0", "no", "off"):
+            weakening.append("web_auth_enabled")
+    if new_exempt_localhost is True and not settings.web_auth_exempt_localhost:
+        weakening.append("web_auth_exempt_localhost")
+    if not weakening:
+        return
+
+    stored = settings.web_password_hash or settings.web_password
+    if not stored:
+        return  # no admin password configured yet: nothing to verify against
+
+    client_ip = get_client_ip(request)
+    locked, remaining = BruteForceGuard.is_locked(client_ip)
+    if locked:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Слишком много неверных попыток. Повторите через {remaining // 60 + 1} мин.",
+        )
+    if not provided_password or not verify_password(provided_password, stored):
+        if provided_password:
+            BruteForceGuard.record_failure(client_ip)
+        raise HTTPException(
+            status_code=403,
+            detail="Для ослабления защиты веб-доступа (" + ", ".join(weakening) + ") введите текущий пароль администратора (поле «Текущий пароль» в настройках веб-доступа) и повторите сохранение.",
+        )
+    BruteForceGuard.record_success(client_ip)
+
+
+def _require_token_for_telegram_endpoint_change(s: "SettingsUpdate") -> None:
+    """Blocks silent redirection of the stored bot token to another API URL / proxy.
+
+    Mirrors the protection in /api/telegram/test: when api_url or proxy changes,
+    the token must be supplied explicitly in the same request.
+    """
+    saved_api = (settings.telegram_api_url or "https://api.telegram.org").strip().rstrip("/")
+    api_changed = False
+    if s.telegram_api_url is not None:
+        new_api = (s.telegram_api_url.strip() or "https://api.telegram.org").rstrip("/")
+        api_changed = new_api != saved_api
+
+    proxy_changed = False
+    if s.telegram_proxy is not None:
+        new_proxy = s.telegram_proxy.strip()
+        if new_proxy and "••" not in new_proxy:
+            proxy_changed = new_proxy != (settings.telegram_proxy or "")
+
+    if not (api_changed or proxy_changed):
+        return
+    token = (s.telegram_bot_token or "").strip()
+    if not token or token.startswith("••"):
+        raise HTTPException(
+            status_code=400,
+            detail="При изменении api_url или proxy необходимо явно указать token в теле запроса",
+        )
 
 
 class TestConnRequest(BaseModel):
@@ -293,7 +378,11 @@ async def test_keenetic_auth(req: TestConnRequest):
         ow_host = req.openwrt_host or req.router_host or settings.openwrt_host
         ow_port = req.openwrt_port or 80
         ow_user = req.openwrt_username or req.router_user or settings.openwrt_username or "root"
-        ow_pwd = req.openwrt_password if (req.openwrt_password and req.openwrt_password.strip()) else settings.openwrt_password
+        ow_supplied_pwd = req.openwrt_password.strip() if (req.openwrt_password and req.openwrt_password.strip()) else None
+        if not ow_supplied_pwd and ow_host != settings.openwrt_host:
+            # Never replay the stored router password to a host the caller just made up.
+            return {"status": "error", "message": "Для нового адреса роутера укажите пароль: сохранённый пароль не отправляется на другой хост"}
+        ow_pwd = ow_supplied_pwd if ow_supplied_pwd else settings.openwrt_password
         ow_https = bool(req.openwrt_use_https)
         is_same_host = (ow_host == settings.openwrt_host and r_type == (settings.router_type or "keenetic"))
         test_backend = OpenWrtBackend(host=ow_host, port=ow_port, username=ow_user, password=ow_pwd, use_https=ow_https)
@@ -330,7 +419,11 @@ async def test_keenetic_auth(req: TestConnRequest):
     else:
         r_host = req.router_host or settings.router_host
         r_user = req.router_user or settings.router_user
-        pwd = req.router_password if (req.router_password and req.router_password.strip()) else (keenetic_client.password or settings.router_password)
+        supplied_pwd = req.router_password.strip() if (req.router_password and req.router_password.strip()) else None
+        if not supplied_pwd and r_host != settings.router_host:
+            # Never replay the stored router password to a host the caller just made up.
+            return {"status": "error", "message": "Для нового адреса роутера укажите пароль: сохранённый пароль не отправляется на другой хост"}
+        pwd = supplied_pwd if supplied_pwd else (keenetic_client.password or settings.router_password)
         is_same_host = (r_host == settings.router_host and r_type == (settings.router_type or "keenetic"))
         res = await keenetic_client.authenticate(
             host=r_host,
@@ -359,7 +452,16 @@ async def test_keenetic_auth(req: TestConnRequest):
 
 
 @router.post("/api/settings")
-async def save_app_settings(s: SettingsUpdate):
+async def save_app_settings(s: SettingsUpdate, request: Request):
+    _require_password_for_weakening(
+        request,
+        s.current_password,
+        new_host=s.web_host,
+        new_auth_mode=s.web_auth_enabled,
+        new_exempt_localhost=s.web_auth_exempt_localhost,
+    )
+    _require_token_for_telegram_endpoint_change(s)
+
     db = get_db()
     keenetic_client = get_keenetic_client()
     sniffer = get_sniffer()
@@ -889,6 +991,13 @@ async def get_network_access_settings():
 @router.post("/api/settings/network_access")
 async def update_network_access_settings(req: NetworkAccessUpdateRequest, request: Request):
     """Updates network binding interface, authentication policy, and administrator password."""
+    _require_password_for_weakening(
+        request,
+        req.current_password or req.old_password,
+        new_host=req.web_host,
+        new_auth_mode=req.web_auth_enabled,
+        new_exempt_localhost=req.web_auth_exempt_localhost,
+    )
     db = get_db()
     host_changed = False
     if req.web_host is not None and req.web_host.strip():

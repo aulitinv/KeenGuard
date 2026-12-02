@@ -132,6 +132,18 @@ def _parse_trusted_proxies() -> list[str]:
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
+def _parse_trusted_hosts() -> list[str]:
+    """Extra DNS names allowed in the HTTP Host header (comma-separated TRUSTED_HOSTS).
+
+    IP literals, localhost and dot-less LAN names are always accepted; list here any
+    public/FQDN names used to reach the UI (e.g. through a reverse proxy).
+    """
+    raw = os.getenv("TRUSTED_HOSTS", "").strip()
+    if not raw:
+        return []
+    return [h.strip().lower() for h in raw.split(",") if h.strip()]
+
+
 def persist_web_auth_settings(
     web_host: Optional[str] = None,
     web_auth_enabled: Optional[str] = None,
@@ -172,6 +184,7 @@ class Settings(BaseModel):
     web_auth_exempt_localhost: bool = Field(default=os.getenv("WEB_AUTH_EXEMPT_LOCALHOST", "true").lower() in ("true", "1", "yes"), description="Exempt requests from 127.0.0.1/::1 from authentication")
     web_session_secret: str = Field(default=os.getenv("WEB_SESSION_SECRET", ""), description="Secret key for signing session tokens")
     trusted_proxies: list[str] = Field(default_factory=_parse_trusted_proxies, description="Trusted reverse proxy IP addresses for X-Forwarded-For evaluation")
+    trusted_hosts: list[str] = Field(default_factory=_parse_trusted_hosts, description="Additional DNS names accepted in the Host header (DNS-rebinding protection)")
     dev_reload: bool = Field(default=os.getenv("KEENGUARD_DEV_RELOAD", "false").lower() in ("true", "1", "yes"), description="Synchronously rebuild HTML templates on GET / in development mode")
 
     # Router Platform Configuration ("keenetic" | "openwrt")
@@ -194,6 +207,9 @@ class Settings(BaseModel):
     openwrt_password: str = Field(default=os.getenv("OPENWRT_PASSWORD", ""), description="OpenWrt admin password")
     openwrt_ubus_path: str = Field(default=os.getenv("OPENWRT_UBUS_PATH", "/ubus"), description="Path to OpenWrt ubus endpoint")
     openwrt_verify_tls: bool = Field(default=os.getenv("OPENWRT_VERIFY_TLS", "false").lower() in ("true", "1", "yes"), description="Verify SSL/TLS certificate for OpenWrt HTTPS connection")
+
+    # TLS verification for on-premise DNS providers (AdGuard Home / Pi-hole). Set to false only for self-signed certificates.
+    dns_provider_verify_tls: bool = Field(default=os.getenv("DNS_PROVIDER_VERIFY_TLS", "true").lower() in ("true", "1", "yes"), description="Verify TLS certificates of AdGuard Home / Pi-hole")
 
     # Database & PCAP storage
     db_path: Path = Field(default=DATA_DIR / "keenguard.db")

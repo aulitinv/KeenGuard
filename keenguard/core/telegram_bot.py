@@ -1,6 +1,8 @@
 """Stateful Telegram bot polling worker, interactive menus, callbacks, and inline builders."""
 import asyncio
+from collections import OrderedDict
 from datetime import datetime
+import hashlib
 import html
 import json
 import logging
@@ -14,6 +16,35 @@ from keenguard.config import settings
 from keenguard.core.domain_analyzer import is_ip_address_string, is_forbidden_or_local_domain
 
 logger = logging.getLogger("keenguard.telegram_bot")
+
+# Telegram Bot API rejects the WHOLE message if any button has callback_data > 64 bytes.
+TELEGRAM_CALLBACK_LIMIT = 64
+_CALLBACK_REFS: "OrderedDict[str, str]" = OrderedDict()
+_CALLBACK_REFS_MAX = 500
+
+
+def make_callback_data(prefix: str, value: str) -> str:
+    """Builds '<prefix>:<value>' callback data that always fits Telegram's 64-byte limit.
+
+    Short values are embedded as-is (stateless). Longer ones are replaced by an in-memory
+    reference '<prefix>:~<id>' (bounded LRU); such buttons stop working after an app restart.
+    """
+    direct = f"{prefix}:{value}"
+    if len(direct.encode("utf-8")) <= TELEGRAM_CALLBACK_LIMIT:
+        return direct
+    ref = hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+    _CALLBACK_REFS[ref] = value
+    _CALLBACK_REFS.move_to_end(ref)
+    while len(_CALLBACK_REFS) > _CALLBACK_REFS_MAX:
+        _CALLBACK_REFS.popitem(last=False)
+    return f"{prefix}:~{ref}"
+
+
+def resolve_callback_value(value: str) -> str:
+    """Inverse of make_callback_data for the part after the prefix; '' if the reference expired."""
+    if value.startswith("~"):
+        return _CALLBACK_REFS.get(value[1:], "")
+    return value
 
 
 class TelegramBotWorker:
@@ -622,7 +653,10 @@ class TelegramBotWorker:
             else:
                 await self.notifier.answer_callback_query(qid, text="Дампы .pcap для устройства не найдены. Запустите аудит трафика.")
         elif data.startswith("send_pcap_file:"):
-            fname = data.split(":", 1)[1]
+            fname = resolve_callback_value(data.split(":", 1)[1])
+            if not fname:
+                await self.notifier.answer_callback_query(qid, text="Кнопка устарела (приложение перезапускалось). Откройте событие заново.")
+                return
             safe_name = Path(fname).name
             target = settings.pcap_dir / safe_name
             if target.exists() and target.is_file():
@@ -713,8 +747,10 @@ class TelegramBotWorker:
                 action_result = f"✅ Устройству {html.escape(mac)} назначен профиль 'Доверенное'"
                 broadcast_refresh = True
             elif data.startswith("block_dns:"):
-                domain = data.split(":", 1)[1].strip().lower().strip(".")
-                if is_ip_address_string(domain):
+                domain = resolve_callback_value(data.split(":", 1)[1]).strip().lower().strip(".")
+                if not domain:
+                    action_result = "⚠️ Кнопка устарела (приложение перезапускалось). Отправьте домен боту ещё раз."
+                elif is_ip_address_string(domain):
                     action_result = f"⚠️ Ошибка: '{html.escape(domain)}' является IP-адресом, а не доменным именем."
                 elif is_forbidden_or_local_domain(domain):
                     action_result = f"⚠️ Запрещено блокировать локальные или системные домены управления роутером."
@@ -723,10 +759,13 @@ class TelegramBotWorker:
                     action_result = f"🚫 Домен {html.escape(domain)} заблокирован в Sinkhole (0.0.0.0)"
                     broadcast_refresh = True
             elif data.startswith("unblock_dns:"):
-                domain = data.split(":", 1)[1].strip().lower().strip(".")
-                await backend.remove_dns_sinkhole(domain)
-                action_result = f"✅ Домен {html.escape(domain)} разблокирован"
-                broadcast_refresh = True
+                domain = resolve_callback_value(data.split(":", 1)[1]).strip().lower().strip(".")
+                if not domain:
+                    action_result = "⚠️ Кнопка устарела (приложение перезапускалось). Отправьте домен боту ещё раз."
+                else:
+                    await backend.remove_dns_sinkhole(domain)
+                    action_result = f"✅ Домен {html.escape(domain)} разблокирован"
+                    broadcast_refresh = True
 
             if broadcast_refresh:
                 try:
@@ -859,8 +898,8 @@ class TelegramBotWorker:
                     keyboard = {
                         "inline_keyboard": [
                             [
-                                {"text": "🚫 Заблокировать (Sinkhole)", "callback_data": f"block_dns:{clean_dom}"},
-                                {"text": "✅ Разблокировать", "callback_data": f"unblock_dns:{clean_dom}"}
+                                {"text": "🚫 Заблокировать (Sinkhole)", "callback_data": make_callback_data("block_dns", clean_dom)},
+                                {"text": "✅ Разблокировать", "callback_data": make_callback_data("unblock_dns", clean_dom)}
                             ],
                             [
                                 {"text": "❌ Отмена", "callback_data": "dismiss"}

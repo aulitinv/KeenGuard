@@ -4,6 +4,8 @@ import logging
 from typing import List, Optional, Any
 import httpx
 
+from keenguard.config import settings
+
 from keenguard.core.dns_providers.base import (
     BaseDnsSecurityProvider,
     UnifiedBlockedDnsQuery,
@@ -73,7 +75,7 @@ class PiHoleProvider(BaseDnsSecurityProvider):
             v5_url += f"&auth={self.api_token}"
 
         try:
-            async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=8.0, verify=settings.dns_provider_verify_tls) as client:
                 resp = await client.get(v5_url)
                 if resp.status_code == 200:
                     data = resp.json()
@@ -125,7 +127,17 @@ class PiHoleProvider(BaseDnsSecurityProvider):
                 profile_or_version="",
                 error_message=f"Таймаут подключения к Pi-hole {self.base_url} (8с)",
             )
-        except httpx.ConnectError:
+        except httpx.ConnectError as conn_err:
+            if "CERTIFICATE_VERIFY_FAILED" in str(conn_err):
+                return DnsProviderStatus(
+                    is_connected=False,
+                    provider_name="Pi-hole",
+                    profile_or_version="",
+                    error_message=(
+                        "Не удалось проверить TLS-сертификат сервера. Для самоподписанного сертификата "
+                        "задайте DNS_PROVIDER_VERIFY_TLS=false в .env (соединение перестанет быть защищённым от подмены)."
+                    ),
+                )
             return DnsProviderStatus(
                 is_connected=False,
                 provider_name="Pi-hole",
@@ -150,7 +162,7 @@ class PiHoleProvider(BaseDnsSecurityProvider):
 
         results: List[UnifiedBlockedDnsQuery] = []
         try:
-            async with httpx.AsyncClient(timeout=12.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=12.0, verify=settings.dns_provider_verify_tls) as client:
                 # Attempt Pi-hole v5 querylog
                 v5_url = f"{self.base_url}/admin/api.php?getAllQueries={min(limit, 500)}"
                 if self.api_token:

@@ -79,6 +79,51 @@ def is_localhost_ip(ip: str) -> bool:
     return clean_ip in ("127.0.0.1", "::1", "localhost")
 
 
+_LAN_ONLY_SUFFIXES = (".local", ".lan", ".home.arpa", ".localdomain")
+
+
+def is_trusted_host_header(host_header: Optional[str]) -> bool:
+    """DNS-rebinding guard: validates the HTTP Host header.
+
+    Accepted: IP literals (cannot be rebound), localhost, dot-less LAN names,
+    reserved LAN-only suffixes, and names listed in settings.trusted_hosts
+    (exact match, or '*.example.com' / '.example.com' for subdomains).
+    Anything else is a public DNS name an attacker could point at 127.0.0.1.
+    """
+    import ipaddress
+    from urllib.parse import urlsplit
+
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return True  # browsers always send Host; HTTP/1.0 clients cannot be rebound
+    try:
+        hostname = urlsplit("//" + raw).hostname
+    except ValueError:
+        return False
+    if not hostname:
+        return False
+    hostname = hostname.rstrip(".")
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+    if hostname in ("localhost", "testserver") or "." not in hostname:
+        return True
+    if hostname.endswith(_LAN_ONLY_SUFFIXES):
+        return True
+    for entry in getattr(settings, "trusted_hosts", []) or []:
+        e = entry.strip().lower()
+        if e.startswith("*."):
+            e = e[1:]
+        if e.startswith("."):
+            if hostname.endswith(e) or hostname == e[1:]:
+                return True
+        elif hostname == e:
+            return True
+    return False
+
+
 def get_client_ip(request: Any) -> str:
     """Extracts client IP address safely from FastAPI request or WebSocket.
     Only trusts X-Forwarded-For / X-Real-IP if peer host is in settings.trusted_proxies.

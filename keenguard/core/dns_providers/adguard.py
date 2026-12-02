@@ -3,6 +3,8 @@ import logging
 from typing import List, Optional
 import httpx
 
+from keenguard.config import settings
+
 from keenguard.core.dns_providers.base import (
     BaseDnsSecurityProvider,
     UnifiedBlockedDnsQuery,
@@ -49,7 +51,7 @@ class AdGuardHomeProvider(BaseDnsSecurityProvider):
 
         url = f"{self.base_url}/control/status"
         try:
-            async with httpx.AsyncClient(timeout=8.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=8.0, verify=settings.dns_provider_verify_tls) as client:
                 resp = await client.get(url, auth=self._get_auth())
                 if resp.status_code == 200:
                     data = resp.json()
@@ -94,7 +96,17 @@ class AdGuardHomeProvider(BaseDnsSecurityProvider):
                 profile_or_version="",
                 error_message=f"Таймаут подключения к {self.base_url} (8с)",
             )
-        except httpx.ConnectError:
+        except httpx.ConnectError as conn_err:
+            if "CERTIFICATE_VERIFY_FAILED" in str(conn_err):
+                return DnsProviderStatus(
+                    is_connected=False,
+                    provider_name="AdGuard Home",
+                    profile_or_version="",
+                    error_message=(
+                        "Не удалось проверить TLS-сертификат сервера. Для самоподписанного сертификата "
+                        "задайте DNS_PROVIDER_VERIFY_TLS=false в .env (соединение перестанет быть защищённым от подмены)."
+                    ),
+                )
             return DnsProviderStatus(
                 is_connected=False,
                 provider_name="AdGuard Home",
@@ -125,7 +137,7 @@ class AdGuardHomeProvider(BaseDnsSecurityProvider):
 
         results: List[UnifiedBlockedDnsQuery] = []
         try:
-            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            async with httpx.AsyncClient(timeout=10.0, verify=settings.dns_provider_verify_tls) as client:
                 resp = await client.get(url, auth=self._get_auth(), params=params)
                 if resp.status_code != 200:
                     logger.warning("AdGuard Home querylog fetch failed: HTTP %s", resp.status_code)

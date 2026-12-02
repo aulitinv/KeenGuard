@@ -102,6 +102,13 @@ MAX_WS_MESSAGES_PER_SECOND: int = 30
 
 @router.websocket("/ws/live")
 async def websocket_endpoint(websocket: WebSocket):
+    # DNS-rebinding protection: reject untrusted public DNS names in the Host header
+    from keenguard.web.auth import is_trusted_host_header
+    if not is_trusted_host_header(websocket.headers.get("host")):
+        logger.warning("Rejected WebSocket with untrusted Host header: %r", websocket.headers.get("host"))
+        await websocket.close(code=1008)
+        return
+
     # CSWSH Protection: validate Origin header if present
     origin = websocket.headers.get("origin")
     if origin:

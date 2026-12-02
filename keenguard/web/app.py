@@ -10,6 +10,7 @@ from keenguard.config import settings
 
 # Authentication & LAN access guard
 from keenguard.web.routes.auth import is_request_authorized
+from keenguard.web.auth import is_trusted_host_header
 
 # Core singletons and database
 from keenguard.db.database import db
@@ -137,6 +138,21 @@ async def web_auth_middleware(request: Request, call_next):
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def host_header_guard_middleware(request: Request, call_next):
+    """DNS-rebinding protection: reject requests whose Host is an untrusted public DNS name.
+
+    Registered last so it runs first (outermost), before any auth-exemption logic.
+    """
+    if not is_trusted_host_header(request.headers.get("host")):
+        logger.warning("Rejected request with untrusted Host header: %r", request.headers.get("host"))
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": "Invalid Host header. Add this name to TRUSTED_HOSTS in .env to allow it."},
+        )
     return await call_next(request)
 
 

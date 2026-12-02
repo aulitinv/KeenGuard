@@ -227,11 +227,11 @@ class TelegramNotifier:
         except (httpx.HTTPError, json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
             logger.debug("Failed to edit message text: %s", e)
             return False
-            logger.debug("Failed to edit message text: %s", e)
-            return False
 
     async def send_alert(self, event: SecurityEvent) -> bool:
         """Formats and sends a security alert with contextual action buttons to Telegram."""
+        from keenguard.core.telegram_bot import make_callback_data
+
         if not settings.telegram_enabled:
             return False
 
@@ -318,14 +318,14 @@ class TelegramNotifier:
             ])
         elif event.event_type in ("rogue_dns", "ad_threat") and event.details and event.details.get("domain"):
             dom = event.details["domain"]
-            keyboard.append([{"text": f"🚫 Заблокировать {dom[:20]}", "callback_data": f"block_dns:{dom}"}])
+            keyboard.append([{"text": f"🚫 Заблокировать {dom[:20]}", "callback_data": make_callback_data("block_dns", dom)}])
         elif event.event_type in ("dns_sinkhole", "sinkhole_blocked", "dns_blocked") and event.details and event.details.get("domain"):
             dom = event.details["domain"]
-            keyboard.append([{"text": f"✅ Разблокировать {dom[:20]}", "callback_data": f"unblock_dns:{dom}"}])
+            keyboard.append([{"text": f"✅ Разблокировать {dom[:20]}", "callback_data": make_callback_data("unblock_dns", dom)}])
 
         pcap_file = getattr(event, "pcap_file", None) or (event.details.get("pcap_file") if event.details else None)
         if pcap_file:
-            keyboard.append([{"text": "📦 Скачать PCAP файл", "callback_data": f"send_pcap_file:{pcap_file}"}])
+            keyboard.append([{"text": "📦 Скачать PCAP файл", "callback_data": make_callback_data("send_pcap_file", str(pcap_file))}])
 
         reply_markup = {"inline_keyboard": keyboard} if keyboard else None
         text = "\n".join(lines)
