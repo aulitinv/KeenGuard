@@ -97,10 +97,30 @@ PUBLIC_EXACT_PATHS = {
 
 PUBLIC_PATH_PREFIXES = (
     "/static/",
-    "/docs",
-    "/redoc",
-    "/openapi.json",
 )
+
+# Interactive API docs expose the whole API surface: they require authentication like /api/*.
+DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
+
+# The UI relies on inline event handlers and CDN scripts (Tailwind, Lucide, Chart.js), so script-src
+# keeps 'unsafe-inline'; the rest of the policy still blocks exfiltration (connect-src), plugins,
+# <base> hijacking, foreign form targets and framing.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://unpkg.com https://cdn.jsdelivr.net",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
+
+
+def _is_docs_path(path: str) -> bool:
+    return path in DOCS_PATHS or path.startswith("/docs/")
 
 
 @app.middleware("http")
@@ -110,6 +130,8 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if not _is_docs_path(request.url.path):  # Swagger UI needs inline scripts from a CDN
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
     return response
 
 
@@ -130,7 +152,7 @@ async def web_auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     # Enforce authentication on all protected API routes
-    if path.startswith("/api/"):
+    if path.startswith("/api/") or _is_docs_path(path):
         if not is_request_authorized(request):
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,

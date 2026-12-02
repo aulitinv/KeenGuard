@@ -26,17 +26,35 @@ LOCKOUT_DURATION = 900  # 15 minutes
 MAX_TRACKED_IPS = 1000
 
 
-def hash_password(password: str, salt: Optional[str] = None) -> str:
-    """Hashes a password using PBKDF2-HMAC-SHA256 with 100,000 iterations."""
+# OWASP (2023) guidance for PBKDF2-HMAC-SHA256. Older hashes (e.g. 100000) keep verifying
+# and are transparently upgraded on the next successful login.
+PBKDF2_ITERATIONS = 600_000
+MAX_PBKDF2_ITERATIONS = 5_000_000  # sanity cap against a tampered .env burning CPU
+_PBKDF2_PREFIX = "pbkdf2:sha256:"
+
+
+def hash_password(password: str, salt: Optional[str] = None, iterations: Optional[int] = None) -> str:
+    """Hashes a password using PBKDF2-HMAC-SHA256 (PBKDF2_ITERATIONS by default)."""
+    iters = iterations or PBKDF2_ITERATIONS
     if not salt:
         salt = secrets.token_hex(16)
     dk = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt.encode("utf-8"),
-        100000,
+        iters,
     )
-    return f"pbkdf2:sha256:100000${salt}${dk.hex()}"
+    return f"{_PBKDF2_PREFIX}{iters}${salt}${dk.hex()}"
+
+
+def password_hash_needs_upgrade(stored_hash: str) -> bool:
+    """True when a stored PBKDF2 hash uses fewer iterations than the current standard."""
+    if not stored_hash or not stored_hash.startswith(_PBKDF2_PREFIX):
+        return False
+    try:
+        return int(stored_hash.split("$")[0].rsplit(":", 1)[1]) < PBKDF2_ITERATIONS
+    except (ValueError, IndexError):
+        return False
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
@@ -48,9 +66,15 @@ def verify_password(password: str, stored_hash: str) -> bool:
             parts = stored_hash.split("$")
             if len(parts) != 3:
                 return False
+            try:
+                iterations = int(parts[0].rsplit(":", 1)[1])
+            except (ValueError, IndexError):
+                return False
+            if not (1 <= iterations <= MAX_PBKDF2_ITERATIONS):
+                return False
             salt = parts[1]
             target_hash = parts[2]
-            computed = hash_password(password, salt=salt).split("$")[2]
+            computed = hash_password(password, salt=salt, iterations=iterations).split("$")[2]
             return hmac.compare_digest(computed, target_hash)
         except Exception as e:
             logger.warning("Error verifying password hash: %s", e)

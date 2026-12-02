@@ -1,4 +1,5 @@
 ﻿"""Authentication and access control routes for KeenGuard Web UI."""
+import asyncio
 import logging
 from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -16,6 +17,7 @@ from keenguard.web.auth import (
     is_localhost_ip,
     revoke_session,
     revoke_all_sessions,
+    password_hash_needs_upgrade,
     validate_session,
     verify_password,
 )
@@ -31,6 +33,37 @@ class LoginRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     old_password: Optional[str] = Field(default="", description="Current password (if set)")
     new_password: str = Field(..., min_length=6, description="New admin password")
+
+
+def _is_https_request(request: Request) -> bool:
+    """True for direct HTTPS, or for X-Forwarded-Proto: https from a trusted reverse proxy."""
+    if request.url.scheme == "https":
+        return True
+    peer = request.client.host if request.client else ""
+    if peer and peer in set(getattr(settings, "trusted_proxies", []) or []):
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        return proto == "https"
+    return False
+
+
+async def _upgrade_stored_password(password: str) -> None:
+    """Re-hashes the admin password with current parameters (also replaces a plaintext WEB_PASSWORD)."""
+    try:
+        new_hash = await asyncio.to_thread(hash_password, password)
+        settings.web_password_hash = new_hash
+        settings.web_password = ""
+        from keenguard.web.state import get_db
+        await get_db().save_setting("web_password_hash", new_hash)
+        persist_web_auth_settings(web_password_hash=new_hash, clear_web_password=True)
+        try:
+            from keenguard.core.config_service import config_service
+            config_service._cache["web_password_hash"] = new_hash
+            config_service._cache["web_password"] = ""
+        except Exception as ex:  # cache sync is best-effort
+            logger.debug("Failed to sync config_service cache after password upgrade: %s", ex)
+        logger.info("Admin password hash upgraded to the current PBKDF2 parameters")
+    except Exception as ex:  # never fail a successful login because of the upgrade
+        logger.warning("Could not upgrade stored admin password hash: %s", ex)
 
 
 def get_current_session_token(request: Request) -> Optional[str]:
@@ -96,7 +129,8 @@ async def login(body: LoginRequest, request: Request, response: Response):
 
     is_valid = False
     if target_hash:
-        is_valid = verify_password(body.password, target_hash)
+        # PBKDF2 is CPU-heavy: keep it off the event loop
+        is_valid = await asyncio.to_thread(verify_password, body.password, target_hash)
     elif target_plain:
         is_valid = verify_password(body.password, target_plain)
     else:
@@ -114,6 +148,8 @@ async def login(body: LoginRequest, request: Request, response: Response):
 
     # 3. Successful login: reset brute-force counter and issue session
     BruteForceGuard.record_success(client_ip)
+    if (target_hash and password_hash_needs_upgrade(target_hash)) or (not target_hash and target_plain):
+        await _upgrade_stored_password(body.password)
     token = create_session()
     response.set_cookie(
         key=COOKIE_NAME,
@@ -121,7 +157,7 @@ async def login(body: LoginRequest, request: Request, response: Response):
         max_age=DEFAULT_SESSION_LIFETIME,
         httponly=True,
         samesite="lax",
-        secure=False,  # Allow local LAN HTTP without SSL warnings
+        secure=_is_https_request(request),  # plain-HTTP LAN access keeps working
         path="/",
     )
     logger.info("Successful Web UI authentication from IP: %s", client_ip)

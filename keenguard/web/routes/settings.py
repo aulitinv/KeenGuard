@@ -1,4 +1,5 @@
 """System status, Keenetic connection settings, policies, Telegram, and IoT storage configuration."""
+import asyncio
 import json
 import logging
 from typing import Optional, Dict, Any
@@ -129,7 +130,7 @@ class NetworkAccessUpdateRequest(BaseModel):
     current_password: Optional[str] = None  # required to weaken web access protection
 
 
-def _require_password_for_weakening(
+async def _require_password_for_weakening(
     request: Request,
     provided_password: Optional[str],
     *,
@@ -167,7 +168,7 @@ def _require_password_for_weakening(
             status_code=429,
             detail=f"Слишком много неверных попыток. Повторите через {remaining // 60 + 1} мин.",
         )
-    if not provided_password or not verify_password(provided_password, stored):
+    if not provided_password or not await asyncio.to_thread(verify_password, provided_password, stored):
         if provided_password:
             BruteForceGuard.record_failure(client_ip)
         raise HTTPException(
@@ -453,7 +454,7 @@ async def test_keenetic_auth(req: TestConnRequest):
 
 @router.post("/api/settings")
 async def save_app_settings(s: SettingsUpdate, request: Request):
-    _require_password_for_weakening(
+    await _require_password_for_weakening(
         request,
         s.current_password,
         new_host=s.web_host,
@@ -991,7 +992,7 @@ async def get_network_access_settings():
 @router.post("/api/settings/network_access")
 async def update_network_access_settings(req: NetworkAccessUpdateRequest, request: Request):
     """Updates network binding interface, authentication policy, and administrator password."""
-    _require_password_for_weakening(
+    await _require_password_for_weakening(
         request,
         req.current_password or req.old_password,
         new_host=req.web_host,
