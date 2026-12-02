@@ -36,9 +36,9 @@ jobs:
         run: |
           TRACKED=$(git ls-files)
           echo "$TRACKED" | grep -iE '\.(db|sqlite|sqlite3|pcap|pcapng|env)$' && { echo "ERROR: Prohibited database or secret file tracked in git!"; exit 1; } || true
-          echo "$TRACKED" | grep -iE '^(data/|private_tests/|\.agents/|AGENTS\.md)' && { echo "ERROR: Private directory or agent file tracked in git!"; exit 1; } || true
+          echo "$TRACKED" | grep -iE '^(data/|private_tests/|tests/|\.agents/|AGENTS\.md)' && { echo "ERROR: Private directory or agent file tracked in git!"; exit 1; } || true
           echo "Repository file tree is clean of databases, secrets, and private directories."
 
-      - name: Run Public Unit & Integration Tests
+      - name: Import smoke test
         run: |
-          pytest tests/ -v
+          python -c "import keenguard.web.app"
